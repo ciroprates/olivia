@@ -181,3 +181,143 @@ describe('createInstallmentTransactions', () => {
     expect(result).toHaveLength(6);
   });
 });
+
+// ─── createInstallmentTransactions: chave sem valor ──────────────────────────
+
+describe('createInstallmentTransactions (valor fora da chave)', () => {
+  const svc = makeService();
+
+  test('descarta sintética quando a real do mesmo número tem centavos diferentes', () => {
+    // Parcela 1 R$ 63,04 e parcela 2 real R$ 63,05: com o valor na chave,
+    // a sintética da parcela 2 não casava e duplicava na HOM.
+    const items = [
+      makeItem({ id: 'tx-1', amount: 63.04, description: 'LOJAS RIACHUELO 01/03', descriptionRaw: 'LOJAS RIACHUELO 01/03' }),
+      makeItem({ id: 'tx-2', amount: 63.05, description: 'LOJAS RIACHUELO 02/03', descriptionRaw: 'LOJAS RIACHUELO 02/03', creditCardMetadata: { installmentNumber: 2, totalInstallments: 3 } })
+    ];
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    const result = svc.createInstallmentTransactions(items);
+    const ids = result.map(i => i.transaction.id);
+    expect(ids).toEqual(['tx-1', 'tx-2', 'synthetic-parcel-tx-1-3/3']);
+    expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('Descartadas 1 parcelas sintéticas'));
+    logSpy.mockRestore();
+  });
+
+  test('centavos diferentes com mesma purchaseDate continuam casando', () => {
+    const purchaseDate = '2026-08-23T00:00:00.000Z';
+    const items = [
+      makeItem({ id: 'tx-1', amount: 63.04, description: 'LOJAS RIACHUELO 01/03', descriptionRaw: 'LOJAS RIACHUELO 01/03', creditCardMetadata: { installmentNumber: 1, totalInstallments: 3, purchaseDate } }),
+      makeItem({ id: 'tx-2', amount: 63.05, description: 'LOJAS RIACHUELO 02/03', descriptionRaw: 'LOJAS RIACHUELO 02/03', creditCardMetadata: { installmentNumber: 2, totalInstallments: 3, purchaseDate } })
+    ];
+    const result = svc.createInstallmentTransactions(items);
+    expect(result.map(i => i.transaction.id)).toEqual(['tx-1', 'tx-2', 'synthetic-parcel-tx-1-3/3']);
+  });
+
+  test('regressão Pacheco: compras distintas mesmo lojista/conta/3x não colidem', () => {
+    // DROGARIAS PACHECO, Bradesco, 3x: R$ 111,69 (só parcela 1 real) e
+    // R$ 73,19 (parcelas 1, 2 e 3 reais). Sem purchaseDate na chave, as
+    // sintéticas 2/3 e 3/3 da compra de R$ 111,69 sumiam (R$ 223,38).
+    const desc = n => `DROGARIAS PACHECO 0${n}/03`;
+    const item = (id, amount, n, purchaseDate) => ({
+      ...makeItem({ id, amount, description: desc(n), descriptionRaw: desc(n), creditCardMetadata: { installmentNumber: n, totalInstallments: 3, purchaseDate } }),
+      bankName: 'Bradesco'
+    });
+    const items = [
+      item('pacheco-a1', 111.69, 1, '2026-11-10T00:00:00.000Z'),
+      item('pacheco-b1', 73.19, 1, '2026-11-20T00:00:00.000Z'),
+      item('pacheco-b2', 73.19, 2, '2026-11-20T00:00:00.000Z'),
+      item('pacheco-b3', 73.19, 3, '2026-11-20T00:00:00.000Z')
+    ];
+    const result = svc.createInstallmentTransactions(items);
+    const ids = result.map(i => i.transaction.id);
+    expect(ids).toContain('synthetic-parcel-pacheco-a1-2/3');
+    expect(ids).toContain('synthetic-parcel-pacheco-a1-3/3');
+    expect(ids.filter(id => id.startsWith('synthetic-parcel-pacheco-b'))).toHaveLength(0);
+    expect(result).toHaveLength(6);
+  });
+});
+
+// ─── deduplicateTransactions (por tx.id) ─────────────────────────────────────
+
+describe('deduplicateTransactions', () => {
+  const svc = makeService();
+
+  function plainItem(overrides = {}) {
+    return {
+      transaction: {
+        id: 'tx-1',
+        accountId: 'acc-1',
+        amount: 63.04,
+        date: '2026-08-23T12:00:00.000Z',
+        description: 'LOJAS RIACHUELO',
+        descriptionRaw: 'LOJAS RIACHUELO',
+        updatedAt: '2026-08-23T12:00:00.000Z',
+        ...overrides
+      }
+    };
+  }
+
+  beforeEach(() => {
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  test('compra repetida legítima com IDs diferentes sobrevive', async () => {
+    const items = [
+      plainItem({ id: 'tx-1', amount: 63.04 }),
+      plainItem({ id: 'tx-2', amount: 63.05 }),
+      plainItem({ id: 'tx-3', amount: 63.04 })
+    ];
+    const { result, removed } = await svc.deduplicateTransactions(items);
+    expect(result.map(i => i.transaction.id)).toEqual(['tx-1', 'tx-2', 'tx-3']);
+    expect(removed).toHaveLength(0);
+  });
+
+  test('mesmo tx.id repetido fica só com o mais recente', async () => {
+    const items = [
+      plainItem({ id: 'tx-1', amount: 63.04, updatedAt: '2026-08-23T12:00:00.000Z' }),
+      plainItem({ id: 'tx-1', amount: 63.05, updatedAt: '2026-08-24T12:00:00.000Z' })
+    ];
+    const { result, removed } = await svc.deduplicateTransactions(items);
+    expect(result).toHaveLength(1);
+    expect(result[0].transaction.amount).toBe(63.05);
+    expect(removed).toHaveLength(1);
+  });
+
+  test('loga quando o mesmo tx.id vem com campos divergentes', async () => {
+    const items = [
+      plainItem({ id: 'tx-1', amount: 63.04 }),
+      plainItem({ id: 'tx-1', amount: 63.05, updatedAt: '2026-08-24T12:00:00.000Z' })
+    ];
+    await svc.deduplicateTransactions(items);
+    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('tx.id repetido com campos divergentes (amount)'));
+  });
+
+  test('não loga divergência quando as cópias são idênticas', async () => {
+    const items = [plainItem({ id: 'tx-1' }), plainItem({ id: 'tx-1' })];
+    await svc.deduplicateTransactions(items);
+    expect(console.warn).not.toHaveBeenCalled();
+  });
+
+  test('idempotência: deduplicar o resultado de novo não muda nada', async () => {
+    const items = [
+      plainItem({ id: 'tx-1' }),
+      plainItem({ id: 'tx-1', updatedAt: '2026-08-24T12:00:00.000Z' }),
+      plainItem({ id: 'tx-2', amount: 63.05 })
+    ];
+    const first = await svc.deduplicateTransactions(items);
+    const second = await svc.deduplicateTransactions(first.result);
+    expect(second.result).toEqual(first.result);
+    expect(second.removed).toHaveLength(0);
+  });
+
+  test('assertUniqueTransactionIds aborta com Id repetido no lote', () => {
+    expect(() => svc.assertUniqueTransactionIds([plainItem({ id: 'tx-1' }), plainItem({ id: 'tx-1' })]))
+      .toThrow(/Id repetido no lote/);
+    expect(() => svc.assertUniqueTransactionIds([plainItem({ id: 'tx-1' }), plainItem({ id: 'tx-2' })]))
+      .not.toThrow();
+  });
+});

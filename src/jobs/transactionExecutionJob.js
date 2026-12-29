@@ -4,6 +4,7 @@ const { banks: defaultBanks, options: defaultOptions } = require('../../config')
 const TransactionService = require('../services/transactionService');
 const { generateCSV, getTransactionsArray } = require('../utils/csvUtils');
 const { updateSheet } = require('../services/googleSheetsService');
+const { withExecutionLock } = require('../utils/executionLock');
 
 const transactionService = new TransactionService(
   process.env.PLUGGY_CLIENT_ID,
@@ -230,6 +231,12 @@ function resolveArtifacts(payloadArtifacts = {}) {
 }
 
 async function runTransactionExecution(params = {}, onProgress = () => {}) {
+  // Trava contra execução concorrente: a HOM é reescrita a cada
+  // Processamento e duas execuções simultâneas se sobrescreveriam.
+  return withExecutionLock(() => runTransactionExecutionLocked(params, onProgress));
+}
+
+async function runTransactionExecutionLocked(params = {}, onProgress = () => {}) {
   const banks = resolveBanks(params.banks);
   const options = resolveOptions(params.options);
   const sheet = resolveSheet(params.sheet);
@@ -248,6 +255,10 @@ async function runTransactionExecution(params = {}, onProgress = () => {}) {
 
   onProgress({ step: 'DEDUPLICATING', progress: 65 });
   const { result: deduplicatedTransactions, removed } = await transactionService.deduplicateTransactions(transactionsWithInstallments);
+
+  // Aborta antes de qualquer gravação se houver Id repetido no lote:
+  // a HOM anterior fica intacta.
+  transactionService.assertUniqueTransactionIds(deduplicatedTransactions);
 
   let removedCsvPath = null;
   let csvPath = null;
