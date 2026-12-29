@@ -21,22 +21,26 @@ function formatDate(transaction) {
 
   let month = d.getMonth() + 1; // getMonth() retorna 0-11, então somamos 1
   let year = d.getFullYear();
-  
+  let day = d.getDate();
+
   // Verifica se é uma transação parcelada no cartão de crédito
-  if (transaction.creditCardMetadata && transaction.creditCardMetadata.installmentNumber > 1) {    
+  if (transaction.creditCardMetadata && transaction.creditCardMetadata.installmentNumber > 1) {
     // Calcula o incremento de meses baseado no número da parcela atual
     // Subtraímos 1 porque a primeira parcela já está na data original
-    let monthIncrement = transaction.creditCardMetadata.installmentNumber - 1;
-    // Soma o incremento ao mês atual para obter o mês correto da parcela
-    month += monthIncrement;
-    // Se a soma dos meses ultrapassar dezembro, ajusta para o próximo ano
-    if (month > 12) {
-      year++; // Incrementa o ano
-      month -= 12; // Ajusta o mês      
-    }     
-  }    
-  // Retorna a data no formato YYYY/MM/DD para transações não parceladas
-  return `${year}/${month}/${d.getDate()}`;
+    const monthIncrement = transaction.creditCardMetadata.installmentNumber - 1;
+    // Soma o incremento ao mês atual (0-based) e normaliza ano/mês,
+    // inclusive para parcelamentos com mais de 12 meses.
+    const totalMonths = (month - 1) + monthIncrement;
+    year += Math.floor(totalMonths / 12);
+    month = (totalMonths % 12) + 1;
+    // Clamp do dia para o último dia do mês de destino: somar meses sem
+    // ajustar o dia gerava datas inválidas (ex.: 31/07 + 2 meses = 31/09,
+    // 31/08/2026 + 6 meses = 29/02/2027 em ano não bissexto).
+    const lastDayOfMonth = new Date(year, month, 0).getDate();
+    day = Math.min(day, lastDayOfMonth);
+  }
+  // Retorna a data no formato YYYY/MM/DD
+  return `${year}/${month}/${day}`;
 }
 
 function formatAmount(transaction) {

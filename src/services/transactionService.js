@@ -58,7 +58,11 @@ class TransactionService {
     const rawDesc = tx.descriptionRaw || tx.description || '';
     const normalized = this._normalizeInstallmentDescription(rawDesc, meta.totalInstallments);
     const bankName = item.bankName || '';
-    return `${bankName}|${tx.accountId || ''}|${tx.amount != null ? tx.amount : ''}|${meta.totalInstallments}|${normalized}`;
+    // O valor NÃO entra na chave: parcelas reais da mesma compra podem vir
+    // com centavos diferentes (taxas/arredondamento, ex.: R$ 63,04 e
+    // R$ 63,05), e incluí-lo fazia a sintética não casar com a real do
+    // mesmo número, gerando duplicata na HOM.
+    return `${bankName}|${tx.accountId || ''}|${meta.totalInstallments}|${normalized}`;
   }
 
   /**
@@ -80,6 +84,7 @@ class TransactionService {
 
     // Pass 2: gerar sintéticas apenas para lacunas
     const synthetic = [];
+    let discardedSynthetic = 0;
 
     transactions.forEach(item => {
       const tx = item.transaction || item;
@@ -91,7 +96,11 @@ class TransactionService {
       const existingNumbers = realInstallments.get(key) || new Set();
 
       for (let installmentNumber = 2; installmentNumber <= meta.totalInstallments; installmentNumber++) {
-        if (existingNumbers.has(installmentNumber)) continue;
+        if (existingNumbers.has(installmentNumber)) {
+          // Já existe a parcela real desse número: a sintética é descartada.
+          discardedSynthetic++;
+          continue;
+        }
 
         synthetic.push({
           ...item,
@@ -105,6 +114,10 @@ class TransactionService {
         });
       }
     });
+
+    if (discardedSynthetic > 0) {
+      console.log(`Descartadas ${discardedSynthetic} parcelas sintéticas que já existiam como reais`);
+    }
 
     return [...transactions, ...synthetic];
   }
@@ -234,6 +247,14 @@ class TransactionService {
     }
   }
 
+  /**
+   * Deduplica por tx.id (identidade estável da Pluggy). A chave antiga
+   * conta+valor+data+descrição apagava compra repetida legítima (mesmo
+   * valor/data/descrição, IDs diferentes) e não pegava duplicata com
+   * centavos diferentes. Compra repetida com IDs distintos sobrevive;
+   * o mesmo ID repetido fica só com a versão mais recente (updatedAt),
+   * logando quando os campos divergem entre as cópias.
+   */
   async deduplicateTransactions(items) {
     const bestByKey = new Map();
     const allByKey = new Map();
@@ -242,27 +263,38 @@ class TransactionService {
       const tx = item.transaction || item;
       if (!tx) continue;
 
-      const dateVal = tx.date?.toISOString
-        ? tx.date.toISOString().slice(0, 10)
-        : (typeof tx.date === 'string' ? tx.date.slice(0, 10) : '');
-
-      const key = [
-        tx.accountId,
-        tx.amount,
-        dateVal,
-        (tx.descriptionRaw || tx.description || '')
-        // billId removed from key to allow matching across months
-      ].join('|');
+      let key;
+      if (tx.id) {
+        key = `id:${tx.id}`;
+      } else {
+        // Sem ID não há identidade estável: cai para a chave composta
+        // antiga só para não duplicar o mesmo lançamento sem ID.
+        const dateVal = tx.date?.toISOString
+          ? tx.date.toISOString().slice(0, 10)
+          : (typeof tx.date === 'string' ? tx.date.slice(0, 10) : '');
+        key = ['sem-id', tx.accountId, tx.amount, dateVal, (tx.descriptionRaw || tx.description || '')].join('|');
+        console.warn(`Transação sem tx.id deduplicada pela chave composta: ${key}`);
+      }
 
       if (!allByKey.has(key)) allByKey.set(key, []);
       allByKey.get(key).push(item);
 
-      const currentUpdated = new Date(tx.updatedAt || 0);
       const existing = bestByKey.get(key);
       if (!existing) {
         bestByKey.set(key, item);
       } else {
         const existingTx = existing.transaction || existing;
+        if (tx.id) {
+          const divergent = ['accountId', 'amount', 'description', 'descriptionRaw']
+            .filter(field => String(existingTx[field] ?? '') !== String(tx[field] ?? ''));
+          const existingDate = existingTx.date ? new Date(existingTx.date).toISOString() : '';
+          const currentDate = tx.date ? new Date(tx.date).toISOString() : '';
+          if (existingDate !== currentDate) divergent.push('date');
+          if (divergent.length > 0) {
+            console.warn(`tx.id repetido com campos divergentes (${divergent.join(', ')}): ${tx.id}`);
+          }
+        }
+        const currentUpdated = new Date(tx.updatedAt || 0);
         const existingUpdated = new Date(existingTx?.updatedAt || 0);
         if (currentUpdated > existingUpdated) {
           bestByKey.set(key, item);
@@ -281,6 +313,26 @@ class TransactionService {
 
     console.log(`Deduplicadas ${removed.length} transações`);
     return { result, removed };
+  }
+
+  /**
+   * Aborta se houver Id repetido no lote final. Deve ser chamado antes de
+   * qualquer escrita destrutiva na HOM: se o lote está inconsistente, a
+   * HOM anterior fica intacta.
+   */
+  assertUniqueTransactionIds(items) {
+    const seen = new Set();
+    const duplicated = new Set();
+    for (const item of items) {
+      const tx = item.transaction || item;
+      const id = tx && tx.id;
+      if (!id) continue;
+      if (seen.has(id)) duplicated.add(id);
+      seen.add(id);
+    }
+    if (duplicated.size > 0) {
+      throw new Error(`Id repetido no lote, gravação abortada: ${[...duplicated].join(', ')}`);
+    }
   }
 
 }

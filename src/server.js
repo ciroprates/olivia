@@ -249,6 +249,20 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { message: validationError });
       }
 
+      // Trava de concorrência: um Processamento por vez. A HOM é apagada
+      // e reescrita a cada execução; execuções simultâneas se
+      // sobrescreveriam. O job também trava (withExecutionLock) como
+      // segunda linha de defesa.
+      const activeExecution = Array.from(executionStore.values())
+        .find((e) => e.status === 'QUEUED' || e.status === 'RUNNING');
+      if (activeExecution) {
+        return sendJson(res, 409, {
+          message: 'Já existe um Processamento em execução',
+          executionId: activeExecution.executionId,
+          status: activeExecution.status
+        });
+      }
+
       const execution = createExecution(normalizeStartPayload(body));
       setImmediate(() => {
         startExecution(execution);
