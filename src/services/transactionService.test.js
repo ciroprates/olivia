@@ -201,6 +201,39 @@ describe('createInstallmentTransactions (valor fora da chave)', () => {
     expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('Descartadas 1 parcelas sintéticas'));
     logSpy.mockRestore();
   });
+
+  test('centavos diferentes com mesma purchaseDate continuam casando', () => {
+    const purchaseDate = '2026-08-23T00:00:00.000Z';
+    const items = [
+      makeItem({ id: 'tx-1', amount: 63.04, description: 'LOJAS RIACHUELO 01/03', descriptionRaw: 'LOJAS RIACHUELO 01/03', creditCardMetadata: { installmentNumber: 1, totalInstallments: 3, purchaseDate } }),
+      makeItem({ id: 'tx-2', amount: 63.05, description: 'LOJAS RIACHUELO 02/03', descriptionRaw: 'LOJAS RIACHUELO 02/03', creditCardMetadata: { installmentNumber: 2, totalInstallments: 3, purchaseDate } })
+    ];
+    const result = svc.createInstallmentTransactions(items);
+    expect(result.map(i => i.transaction.id)).toEqual(['tx-1', 'tx-2', 'synthetic-parcel-tx-1-3/3']);
+  });
+
+  test('regressão Pacheco: compras distintas mesmo lojista/conta/3x não colidem', () => {
+    // DROGARIAS PACHECO, Bradesco, 3x: R$ 111,69 (só parcela 1 real) e
+    // R$ 73,19 (parcelas 1, 2 e 3 reais). Sem purchaseDate na chave, as
+    // sintéticas 2/3 e 3/3 da compra de R$ 111,69 sumiam (R$ 223,38).
+    const desc = n => `DROGARIAS PACHECO 0${n}/03`;
+    const item = (id, amount, n, purchaseDate) => ({
+      ...makeItem({ id, amount, description: desc(n), descriptionRaw: desc(n), creditCardMetadata: { installmentNumber: n, totalInstallments: 3, purchaseDate } }),
+      bankName: 'Bradesco'
+    });
+    const items = [
+      item('pacheco-a1', 111.69, 1, '2026-11-10T00:00:00.000Z'),
+      item('pacheco-b1', 73.19, 1, '2026-11-20T00:00:00.000Z'),
+      item('pacheco-b2', 73.19, 2, '2026-11-20T00:00:00.000Z'),
+      item('pacheco-b3', 73.19, 3, '2026-11-20T00:00:00.000Z')
+    ];
+    const result = svc.createInstallmentTransactions(items);
+    const ids = result.map(i => i.transaction.id);
+    expect(ids).toContain('synthetic-parcel-pacheco-a1-2/3');
+    expect(ids).toContain('synthetic-parcel-pacheco-a1-3/3');
+    expect(ids.filter(id => id.startsWith('synthetic-parcel-pacheco-b'))).toHaveLength(0);
+    expect(result).toHaveLength(6);
+  });
 });
 
 // ─── deduplicateTransactions (por tx.id) ─────────────────────────────────────

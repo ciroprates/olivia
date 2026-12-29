@@ -62,7 +62,22 @@ class TransactionService {
     // com centavos diferentes (taxas/arredondamento, ex.: R$ 63,04 e
     // R$ 63,05), e incluí-lo fazia a sintética não casar com a real do
     // mesmo número, gerando duplicata na HOM.
-    return `${bankName}|${tx.accountId || ''}|${meta.totalInstallments}|${normalized}`;
+    // A data da compra (purchaseDate) entra: sem ela, duas compras
+    // distintas do mesmo lojista, na mesma conta e com o mesmo nº de
+    // parcelas colidiam, e as sintéticas de uma sumiam silenciosamente
+    // quando a outra já tinha as parcelas reais (ex.: DROGARIAS PACHECO
+    // 3x de R$ 111,69 e R$ 73,19). purchaseDate é igual em todas as
+    // parcelas de uma compra; a sintética a herda via creditCardMetadata.
+    // Ausente/inválida, cai para '' (comportamento anterior).
+    const purchaseDate = this._normalizePurchaseDate(meta.purchaseDate);
+    return `${bankName}|${tx.accountId || ''}|${meta.totalInstallments}|${purchaseDate}|${normalized}`;
+  }
+
+  _normalizePurchaseDate(purchaseDate) {
+    if (!purchaseDate) return '';
+    const parsed = new Date(purchaseDate);
+    if (Number.isNaN(parsed.getTime())) return '';
+    return parsed.toISOString().slice(0, 10);
   }
 
   /**
